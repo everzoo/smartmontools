@@ -2185,6 +2185,16 @@ int csmi_device::get_phy_info(CSMI_SAS_PHY_INFO & phy_info, port_2_index_map & p
 
 bool csmi_device::get_raid_drives(std::vector<CSMI_SAS_RAID_DRIVES> & drives)
 {
+  // Only the consumer RST drivers (iaStorA, iaStorAC, iaStorVD, ...) are known to
+  // support these NVMe commands, not iaStorE/S (RSTe, VROC) or AMD rcraid
+  CSMI_SAS_DRIVER_INFO_BUFFER driver_buf;
+  memset(&driver_buf, 0, sizeof(driver_buf));
+  if (!csmi_ioctl(CC_CSMI_SAS_GET_DRIVER_INFO, &driver_buf.IoctlHeader, sizeof(driver_buf)))
+    return false;
+  const char * drv = (const char *)driver_buf.Information.szName;
+  if (!(str_starts_with(drv, "iaStorA") || str_starts_with(drv, "iaStorV")))
+    return set_err(ENOSYS, "Not an Intel RST driver");
+
   CSMI_SAS_RAID_INFO_BUFFER info_buf;
   memset(&info_buf, 0, sizeof(info_buf));
   if (!csmi_ioctl(CC_CSMI_SAS_GET_RAID_INFO, &info_buf.IoctlHeader, sizeof(info_buf)))
@@ -2205,7 +2215,13 @@ bool csmi_device::get_raid_drives(std::vector<CSMI_SAS_RAID_DRIVES> & drives)
     }
     for (unsigned j = 0; j < max_drives; j++) {
       const CSMI_SAS_RAID_DRIVES & d = cfg->Configuration.Drives[j];
-      if (d.bModel[0])
+      if (!d.bModel[0])
+        continue;
+      // Several volumes may share the same drives
+      bool seen = false;
+      for (const auto & d2 : drives)
+        seen = (seen || !memcmp(d2.bSASAddress, d.bSASAddress, sizeof(d.bSASAddress)));
+      if (!seen)
         drives.push_back(d);
     }
   }
@@ -4368,8 +4384,9 @@ class win_intel_rst_device
   public /*extends*/ win_smart_device
 {
 public:
-  win_intel_rst_device(smart_interface * intf, const char * dev_name, const char * req_type)
-  : smart_device(intf, dev_name, "nvme", req_type), nvme_device(nvme_broadcast_nsid), m_path(0) { }
+  win_intel_rst_device(smart_interface * intf, const char * dev_name, const char * req_type,
+    unsigned nsid)
+  : smart_device(intf, dev_name, "nvme", req_type), nvme_device(nsid), m_path(0) { }
 
   virtual bool open() override
   {
@@ -4402,6 +4419,9 @@ public:
       return set_err(EIO, "Intel RST NVMe pass-through failed, Error=%u", (unsigned)GetLastError());
     if (unsigned status = intel_nvme_status(pt))
       return set_nvme_err(out, status);
+    if (in.opcode == nvme_admin_identify && !nonempty(pt.DataBuffer, in.size))
+      return set_err(EIO, "Intel RST NVMe pass-through returned no data, ReturnCode=%u",
+        (unsigned)pt.SRB.ReturnCode);
     memcpy(in.buffer, pt.DataBuffer, in.size);
     out.result = pt.Tail.CplEntry[0];
     return true;
@@ -4635,6 +4655,8 @@ nvme_device * win_smart_interface::get_nvme_device(const char * name, const char
 {
   if (str_starts_with(skipdev(name), "nvme"))
     return new win_nvme_device(this, name, type, nsid);
+  if (str_starts_with(skipdev(name), "intelrst"))
+    return new win_intel_rst_device(this, name, type, nsid);
   return new win10_nvme_device(this, name, type, nsid);
 }
 
@@ -4938,7 +4960,7 @@ smart_device * win_smart_interface::autodetect_smart_device(const char * name)
     return new win_csmi_device(this, name, "");
 
   if (str_starts_with(testname, "intelrst"))
-    return new win_intel_rst_device(this, name, "");
+    return new win_intel_rst_device(this, name, "", 0 /* use default nsid */);
 
   if (str_starts_with(testname, "nvme"))
     return new win_nvme_device(this, name, "", 0 /* use default nsid */);
@@ -5115,7 +5137,7 @@ bool win_smart_interface::scan_smart_devices(smart_device_list & devlist,
       if (nvme && test_dev.get_raid_drives(members)) {
         for (const auto & member : members) {
           snprintf(name, sizeof(name)-1, "/dev/intelrst%d,%u", i, member.bSASAddress[2]);
-          smart_device_auto_ptr dev( new win_intel_rst_device(this, name, "nvme") );
+          smart_device_auto_ptr dev( new win_intel_rst_device(this, name, "nvme", 0) );
           nvme_id_ctrl id_ctrl;
           bool found = (dev->open() && nvme_read_id_ctrl(dev->to_nvme(), id_ctrl));
           dev->close();
