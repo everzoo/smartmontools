@@ -1966,6 +1966,9 @@ public:
   /// Get bitmask of used ports
   unsigned get_ports_used();
 
+  /// Get member drives of all RAID sets
+  bool get_raid_drives(std::vector<CSMI_SAS_RAID_DRIVES> & drives);
+
 protected:
   csmi_device()
     : smart_device(never_called)
@@ -2178,6 +2181,35 @@ int csmi_device::get_phy_info(CSMI_SAS_PHY_INFO & phy_info, port_2_index_map & p
   }
 
   return number_of_ports;
+}
+
+bool csmi_device::get_raid_drives(std::vector<CSMI_SAS_RAID_DRIVES> & drives)
+{
+  CSMI_SAS_RAID_INFO_BUFFER info_buf;
+  memset(&info_buf, 0, sizeof(info_buf));
+  if (!csmi_ioctl(CC_CSMI_SAS_GET_RAID_INFO, &info_buf.IoctlHeader, sizeof(info_buf)))
+    return false;
+  // The driver reports these, so limit them before they size a buffer
+  unsigned num_sets = std::min(info_buf.Information.uNumRaidSets, (__u32)16);
+  unsigned max_drives = std::min(info_buf.Information.uMaxDrivesPerSet, (__u32)64);
+
+  for (unsigned i = 0; i < num_sets; i++) {
+    raw_buffer buf(sizeof(CSMI_SAS_RAID_CONFIG_BUFFER) + max_drives * sizeof(CSMI_SAS_RAID_DRIVES));
+    CSMI_SAS_RAID_CONFIG_BUFFER * cfg = reinterpret_cast<CSMI_SAS_RAID_CONFIG_BUFFER *>(buf.data());
+    cfg->Configuration.uRaidSetIndex = i;
+    if (!csmi_ioctl(CC_CSMI_SAS_GET_RAID_CONFIG, &cfg->IoctlHeader, buf.size()))
+      return false;
+    if (scsi_debugmode > 1) {
+      lib_printf("CSMI_SAS_RAID_CONFIG[%u]: DriveCount=%u\n", i, cfg->Configuration.bDriveCount);
+      dStrHex(buf.data(), buf.size(), 0);
+    }
+    for (unsigned j = 0; j < max_drives; j++) {
+      const CSMI_SAS_RAID_DRIVES & d = cfg->Configuration.Drives[j];
+      if (d.bModel[0])
+        drives.push_back(d);
+    }
+  }
+  return true;
 }
 
 unsigned csmi_device::get_ports_used()
@@ -2486,6 +2518,7 @@ bool win_csmi_device::csmi_ioctl(unsigned code, IOCTL_HEADER * csmi_buffer,
     case CC_CSMI_SAS_GET_DRIVER_INFO:
       sig = CSMI_ALL_SIGNATURE; break;
     case CC_CSMI_SAS_GET_RAID_INFO:
+    case CC_CSMI_SAS_GET_RAID_CONFIG:
       sig = CSMI_RAID_SIGNATURE; break;
     case CC_CSMI_SAS_GET_PHY_INFO:
     case CC_CSMI_SAS_STP_PASSTHRU:
@@ -4326,6 +4359,59 @@ bool win10_nvme_device::nvme_intel_rst_pass_through(const nvme_cmd_in & in, nvme
 }
 
 /////////////////////////////////////////////////////////////////////////////
+// win_intel_rst_device
+// NVMe drive in a RAID set of the Intel RST driver: /dev/intelrstC,P is the
+// drive with path id P behind \\\\.\\ScsiC:
+
+class win_intel_rst_device
+: public /*implements*/ nvme_device,
+  public /*extends*/ win_smart_device
+{
+public:
+  win_intel_rst_device(smart_interface * intf, const char * dev_name, const char * req_type)
+  : smart_device(intf, dev_name, "nvme", req_type), nvme_device(nvme_broadcast_nsid), m_path(0) { }
+
+  virtual bool open() override
+  {
+    unsigned contr_no = ~0; int nc = -1;
+    const char * name = skipdev(get_dev_name());
+    if (!(   sscanf(name, "intelrst%u,%u%n", &contr_no, &m_path, &nc) == 2
+          && nc == (int)strlen(name) && contr_no <= 9 && m_path <= 255))
+      return set_err(EINVAL);
+    char devpath[30];
+    snprintf(devpath, sizeof(devpath), "\\\\.\\Scsi%u:", contr_no);
+    HANDLE h = CreateFileA(devpath, GENERIC_READ|GENERIC_WRITE,
+      FILE_SHARE_READ|FILE_SHARE_WRITE, (SECURITY_ATTRIBUTES *)0, OPEN_EXISTING, 0, 0);
+    if (h == INVALID_HANDLE_VALUE)
+      return set_err(GetLastError() == ERROR_ACCESS_DENIED ? EACCES : ENOENT, "%s: open failed", devpath);
+    set_fh(h);
+    if (!get_nsid())
+      set_nsid(nvme_broadcast_nsid);
+    return true;
+  }
+
+  virtual bool nvme_pass_through(const nvme_cmd_in & in, nvme_cmd_out & out) override
+  {
+    // Only reads: the protocol has no direction field, and writes are untested
+    if (!(in.opcode == nvme_admin_identify || in.opcode == nvme_admin_get_log_page))
+      return set_err(ENOSYS, "NVMe command 0x%02x not supported with Intel RST", in.opcode);
+    if (in.size > 0x1000)
+      return set_err(EINVAL, "NVMe data buffer too large");
+    intel_nvme_pt pt;
+    if (!intel_submit(get_fh(), m_path, in, pt))
+      return set_err(EIO, "Intel RST NVMe pass-through failed, Error=%u", (unsigned)GetLastError());
+    if (unsigned status = intel_nvme_status(pt))
+      return set_nvme_err(out, status);
+    memcpy(in.buffer, pt.DataBuffer, in.size);
+    out.result = pt.Tail.CplEntry[0];
+    return true;
+  }
+
+private:
+  unsigned m_path;
+};
+
+/////////////////////////////////////////////////////////////////////////////
 // win_smart_interface
 // Platform specific interface
 
@@ -4851,6 +4937,9 @@ smart_device * win_smart_interface::autodetect_smart_device(const char * name)
   if (str_starts_with(testname, "csmi"))
     return new win_csmi_device(this, name, "");
 
+  if (str_starts_with(testname, "intelrst"))
+    return new win_intel_rst_device(this, name, "");
+
   if (str_starts_with(testname, "nvme"))
     return new win_nvme_device(this, name, "", 0 /* use default nsid */);
 
@@ -5021,6 +5110,19 @@ bool win_smart_interface::scan_smart_devices(smart_device_list & devlist,
       win_csmi_device test_dev(this, name, "");
       if (!test_dev.open_scsi())
         continue;
+
+      std::vector<CSMI_SAS_RAID_DRIVES> members;
+      if (nvme && test_dev.get_raid_drives(members)) {
+        for (const auto & member : members) {
+          snprintf(name, sizeof(name)-1, "/dev/intelrst%d,%u", i, member.bSASAddress[2]);
+          smart_device_auto_ptr dev( new win_intel_rst_device(this, name, "nvme") );
+          nvme_id_ctrl id_ctrl;
+          bool found = (dev->open() && nvme_read_id_ctrl(dev->to_nvme(), id_ctrl));
+          dev->close();
+          if (found)
+            devlist.push_back(dev);
+        }
+      }
 
       unsigned ports_used = test_dev.get_ports_used();
       if (!ports_used)
