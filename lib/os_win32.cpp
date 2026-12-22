@@ -4196,6 +4196,11 @@ bool intel_submit(HANDLE handle, unsigned path, const nvme_cmd_in & in, intel_nv
   pt.Cmd.CDW0 = in.opcode;
   pt.Cmd.NSID = in.nsid;
   pt.Cmd.CDW10 = in.cdw10;
+  pt.Cmd.CDW11 = in.cdw11;
+  pt.Cmd.CDW12 = in.cdw12;
+  pt.Cmd.CDW13 = in.cdw13;
+  pt.Cmd.CDW14 = in.cdw14;
+  pt.Cmd.CDW15 = in.cdw15;
   pt.Tail.ParamBufLen = sizeof(pt) - sizeof(pt.DataBuffer);
   pt.Tail.ReturnBufferLen = sizeof(pt.DataBuffer);
   if ((in.direction() & nvme_cmd_in::data_out) && in.size && in.buffer)
