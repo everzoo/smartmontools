@@ -4434,6 +4434,11 @@ public:
     // Some members return valid data with an error status. The buffer was zeroed before the
     // command, so any data is from the driver.
     if (!(id_ctrl ? intel_serial_present(pt.DataBuffer, in.size) : nonempty(pt.DataBuffer, in.size))) {
+      if (nvme_debugmode > 1) {
+        print_data(pt.DataBuffer);
+        if (id_ctrl)
+          try_vroc_identify();
+      }
       if (unsigned status = intel_nvme_status(pt))
         return set_nvme_err(out, status);
       if (in.opcode == nvme_admin_identify)
@@ -4459,6 +4464,46 @@ private:
       SetLastError(err);
     }
     return ok;
+  }
+
+  // Print the start of rejected data, if any
+  static void print_data(const UCHAR * data)
+  {
+    if (nonempty(data, 0x1000))
+      dStrHex(data, 0x200, 0);
+  }
+
+  // Only for debugging: check whether the member responds to the protocol of the Intel VROC
+  // driver instead. The result is printed but not used.
+  void try_vroc_identify()
+  {
+    raw_buffer buf(offsetof(NVME_PASS_THROUGH_IOCTL, DataBuffer) + 0x1000);
+    NVME_PASS_THROUGH_IOCTL * pthru = reinterpret_cast<NVME_PASS_THROUGH_IOCTL *>(buf.data());
+    pthru->SrbIoCtrl.HeaderLength = sizeof(SRB_IO_CONTROL);
+    memcpy(pthru->SrbIoCtrl.Signature, "NvmeRAID", 8);
+    pthru->SrbIoCtrl.Timeout = 40;
+    pthru->SrbIoCtrl.ControlCode = NVME_PASS_THROUGH_SRB_IO_CODE;
+    pthru->SrbIoCtrl.ReturnCode = 0x86000000 | (m_path << 8); // In: address, member is the target id
+    pthru->SrbIoCtrl.Length = buf.size() - sizeof(SRB_IO_CONTROL);
+    pthru->NVMeCmd[0] = nvme_admin_identify;
+    pthru->NVMeCmd[10] = 0x01; // Identify Controller
+    pthru->Direction = nvme_cmd_in::data_in;
+    pthru->DataBufferLen = 0x1000;
+    pthru->ReturnBufferLen = buf.size();
+    pthru->DataBuffer[0] = 1;
+
+    DWORD num_out = 0;
+    BOOL ok = DeviceIoControl(get_fh(), IOCTL_SCSI_MINIPORT, pthru, buf.size(), pthru, buf.size(),
+      &num_out, (OVERLAPPED *)0);
+    long err = (ok ? 0 : GetLastError());
+    bool valid = (ok && intel_serial_present(pthru->DataBuffer, 0x1000));
+    lib_printf("  NvmeRAID(target=%u, opcode=0x%02x, cdw10=0x%08x): Error=%ld, ReturnCode=0x%08x, "
+      "CplEntry=%08x %08x %08x %08x, data=%s\n", m_path, (unsigned)pthru->NVMeCmd[0],
+      (unsigned)pthru->NVMeCmd[10], err, (unsigned)pthru->SrbIoCtrl.ReturnCode,
+      (unsigned)pthru->CplEntry[0], (unsigned)pthru->CplEntry[1], (unsigned)pthru->CplEntry[2],
+      (unsigned)pthru->CplEntry[3], (valid ? "yes" : "no"));
+    if (valid)
+      print_data(pthru->DataBuffer);
   }
 
   unsigned m_path;
