@@ -4415,19 +4415,52 @@ public:
     if (in.size > 0x1000)
       return set_err(EINVAL, "NVMe data buffer too large");
     intel_nvme_pt pt;
-    if (!intel_submit(get_fh(), m_path, in, pt))
+    if (!submit(in, pt))
       return set_err(EIO, "Intel RST NVMe pass-through failed, Error=%u", (unsigned)GetLastError());
-    if (unsigned status = intel_nvme_status(pt))
-      return set_nvme_err(out, status);
-    if (in.opcode == nvme_admin_identify && !nonempty(pt.DataBuffer, in.size))
-      return set_err(EIO, "Intel RST NVMe pass-through returned no data, ReturnCode=%u",
-        (unsigned)pt.SRB.ReturnCode);
+
+    bool id_ctrl = (in.opcode == nvme_admin_identify && in.cdw10 == 0x01);
+    if (id_ctrl && !intel_serial_present(pt.DataBuffer, in.size)) {
+      // Possibly only the first command fails, so send Identify Namespace and retry
+      nvme_cmd_in ns_in;
+      ns_in.opcode = nvme_admin_identify;
+      ns_in.nsid = 1;
+      ns_in.size = 0x1000;
+      intel_nvme_pt ns_pt;
+      submit(ns_in, ns_pt);
+      if (!submit(in, pt))
+        return set_err(EIO, "Intel RST NVMe pass-through failed, Error=%u", (unsigned)GetLastError());
+    }
+
+    // Some members return valid data with an error status. The buffer was zeroed before the
+    // command, so any data is from the driver.
+    if (!(id_ctrl ? intel_serial_present(pt.DataBuffer, in.size) : nonempty(pt.DataBuffer, in.size))) {
+      if (unsigned status = intel_nvme_status(pt))
+        return set_nvme_err(out, status);
+      if (in.opcode == nvme_admin_identify)
+        return set_err(EIO, "Intel RST NVMe pass-through returned no data, ReturnCode=%u",
+          (unsigned)pt.SRB.ReturnCode);
+    }
     memcpy(in.buffer, pt.DataBuffer, in.size);
     out.result = pt.Tail.CplEntry[0];
     return true;
   }
 
 private:
+  bool submit(const nvme_cmd_in & in, intel_nvme_pt & pt)
+  {
+    bool ok = intel_submit(get_fh(), m_path, in, pt);
+    if (nvme_debugmode > 1) {
+      long err = (ok ? 0 : GetLastError());
+      lib_printf("  IntelNvm(path=%u, opcode=0x%02x, cdw10=0x%08x): Error=%ld, ReturnCode=%u, "
+        "CplEntry=%08x %08x %08x %08x, data=%s\n", m_path, in.opcode, in.cdw10, err,
+        (unsigned)pt.SRB.ReturnCode, (unsigned)pt.Tail.CplEntry[0], (unsigned)pt.Tail.CplEntry[1],
+        (unsigned)pt.Tail.CplEntry[2], (unsigned)pt.Tail.CplEntry[3],
+        (nonempty(pt.DataBuffer, sizeof(pt.DataBuffer)) ? "yes" : "no"));
+      SetLastError(err);
+    }
+    return ok;
+  }
+
   unsigned m_path;
 };
 
