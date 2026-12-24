@@ -1954,6 +1954,16 @@ bool win_ata_device::ata_identify_is_cached() const
 }
 
 
+// Return true if NVMe commands may be sent to this driver. Only the consumer RST drivers
+// (iaStorA, iaStorAC, iaStorVD, ...) are known to support them, not iaStorE/S (RSTe, VROC)
+// or AMD rcraid
+static bool is_intel_rst_driver(const CSMI_SAS_DRIVER_INFO & info)
+{
+  char name[sizeof(info.szName) + 1] = "";
+  memcpy(name, info.szName, sizeof(info.szName));
+  return (str_starts_with(name, "iaStorA") || str_starts_with(name, "iaStorV"));
+}
+
 //////////////////////////////////////////////////////////////////////
 // csmi_device
 
@@ -2185,14 +2195,11 @@ int csmi_device::get_phy_info(CSMI_SAS_PHY_INFO & phy_info, port_2_index_map & p
 
 bool csmi_device::get_raid_drives(std::vector<CSMI_SAS_RAID_DRIVES> & drives)
 {
-  // Only the consumer RST drivers (iaStorA, iaStorAC, iaStorVD, ...) are known to
-  // support these NVMe commands, not iaStorE/S (RSTe, VROC) or AMD rcraid
   CSMI_SAS_DRIVER_INFO_BUFFER driver_buf;
   memset(&driver_buf, 0, sizeof(driver_buf));
   if (!csmi_ioctl(CC_CSMI_SAS_GET_DRIVER_INFO, &driver_buf.IoctlHeader, sizeof(driver_buf)))
     return false;
-  const char * drv = (const char *)driver_buf.Information.szName;
-  if (!(str_starts_with(drv, "iaStorA") || str_starts_with(drv, "iaStorV")))
+  if (!is_intel_rst_driver(driver_buf.Information))
     return set_err(ENOSYS, "Not an Intel RST driver");
 
   CSMI_SAS_RAID_INFO_BUFFER info_buf;
@@ -3845,11 +3852,219 @@ bool win_nvme_device::nvme_pass_through(const nvme_cmd_in & in, nvme_cmd_out & o
 
 
 /////////////////////////////////////////////////////////////////////////////
+// intel_rst_nvme_device
+// Common code for NVMe drives behind the Intel RST driver, which hides them from
+// the NVMe functions of Windows
+
+#ifndef IOCTL_SCSI_GET_ADDRESS
+#define IOCTL_SCSI_GET_ADDRESS 0x00041018
+#endif
+SMARTMON_STATIC_ASSERT(IOCTL_SCSI_GET_ADDRESS == 0x00041018);
+
+struct INTEL_SCSI_ADDRESS // SCSI_ADDRESS
+{
+  ULONG Length;
+  UCHAR PortNumber;
+  UCHAR PathId;
+  UCHAR TargetId;
+  UCHAR Lun;
+};
+SMARTMON_ASSERT_SIZEOF(INTEL_SCSI_ADDRESS, 8);
+
+#define INTEL_NVME_SIG_STR "IntelNvm"
+#define INTEL_NVME_SRB_IO_CODE 0xf0002808
+
+#pragma pack(1)
+struct INTEL_NVME_PASS_THROUGH
+{
+  SRB_IO_CONTROL SrbIoCtrl;
+  UCHAR Version;
+  UCHAR PathId;
+  UCHAR TargetId;
+  UCHAR Lun;
+  ULONG NVMeCmd[16]; // Command DW[0...15]
+  UCHAR IsIOCommandSet; // 0=Admin command. Moves the next field to an odd offset
+  ULONG CplEntry[4]; // Completion DW[0...3]
+  UCHAR Reserved1[3];
+  ULONG DataBufferOffset;
+  ULONG DataBufferLen;
+  ULONG Reserved2[10];
+  UCHAR DataBuffer[0x1000];
+};
+#pragma pack()
+SMARTMON_ASSERT_SIZEOF(INTEL_NVME_PASS_THROUGH, 164 + 0x1000);
+SMARTMON_STATIC_ASSERT(offsetof(INTEL_NVME_PASS_THROUGH, NVMeCmd) == 0x20);
+SMARTMON_STATIC_ASSERT(offsetof(INTEL_NVME_PASS_THROUGH, CplEntry) == 0x61);
+SMARTMON_STATIC_ASSERT(offsetof(INTEL_NVME_PASS_THROUGH, DataBufferOffset) == 0x74);
+SMARTMON_STATIC_ASSERT(offsetof(INTEL_NVME_PASS_THROUGH, DataBuffer) == 164);
+
+class intel_rst_nvme_device
+: public /*implements*/ nvme_device,
+  public /*extends*/ win_smart_device
+{
+public:
+  /// If HDEVICE is an NVMe drive behind the RST driver and not a RAID volume, return a handle
+  /// of its SCSI port and set PATH. Return INVALID_HANDLE_VALUE otherwise.
+  static HANDLE open_rst_port(HANDLE hdevice, unsigned & path);
+
+protected:
+  explicit intel_rst_nvme_device(unsigned nsid)
+  : smart_device(never_called), nvme_device(nsid) { }
+
+  /// Send command to the drive at PATH, get_fh() has to be the SCSI port.
+  bool intel_rst_pass_through(unsigned path, const nvme_cmd_in & in, nvme_cmd_out & out);
+
+  static bool submit(HANDLE h, unsigned path, const nvme_cmd_in & in, INTEL_NVME_PASS_THROUGH & pthru);
+
+  static bool has_serial(const INTEL_NVME_PASS_THROUGH & pthru);
+
+private:
+  static bool csmi_info_ioctl(HANDLE h, unsigned code, const char * sig, IOCTL_HEADER * buf, unsigned size);
+};
+
+bool intel_rst_nvme_device::submit(HANDLE h, unsigned path, const nvme_cmd_in & in,
+  INTEL_NVME_PASS_THROUGH & pthru)
+{
+  memset(&pthru, 0, sizeof(pthru));
+  pthru.SrbIoCtrl.HeaderLength = sizeof(SRB_IO_CONTROL);
+  memcpy(pthru.SrbIoCtrl.Signature, INTEL_NVME_SIG_STR, sizeof(pthru.SrbIoCtrl.Signature));
+  pthru.SrbIoCtrl.Timeout = 10;
+  pthru.SrbIoCtrl.ControlCode = INTEL_NVME_SRB_IO_CODE;
+  pthru.SrbIoCtrl.Length = sizeof(pthru) - sizeof(SRB_IO_CONTROL);
+  pthru.Version = 1;
+  pthru.PathId = (UCHAR)path;
+  pthru.NVMeCmd[0] = in.opcode;
+  pthru.NVMeCmd[1] = in.nsid;
+  pthru.NVMeCmd[10] = in.cdw10;
+  pthru.NVMeCmd[11] = in.cdw11;
+  pthru.NVMeCmd[12] = in.cdw12;
+  pthru.NVMeCmd[13] = in.cdw13;
+  pthru.NVMeCmd[14] = in.cdw14;
+  pthru.NVMeCmd[15] = in.cdw15;
+  pthru.DataBufferOffset = offsetof(INTEL_NVME_PASS_THROUGH, DataBuffer);
+  pthru.DataBufferLen = sizeof(pthru.DataBuffer);
+
+  DWORD num_out = 0; long err = 0;
+  if (!DeviceIoControl(h, IOCTL_SCSI_MINIPORT, &pthru, sizeof(pthru), &pthru, sizeof(pthru),
+        &num_out, (OVERLAPPED *)0))
+    err = GetLastError();
+
+  if (nvme_debugmode > 1)
+    lib_printf("  IntelNvm(path=%u, opcode=0x%02x, cdw10=0x%08x): Error=%ld, ReturnCode=%u, "
+      "CplEntry=%08x %08x %08x %08x, data=%s\n", path, in.opcode, in.cdw10, err,
+      (unsigned)pthru.SrbIoCtrl.ReturnCode, (unsigned)pthru.CplEntry[0], (unsigned)pthru.CplEntry[1],
+      (unsigned)pthru.CplEntry[2], (unsigned)pthru.CplEntry[3],
+      (nonempty(pthru.DataBuffer, sizeof(pthru.DataBuffer)) ? "yes" : "no"));
+
+  SetLastError(err);
+  return !err;
+}
+
+// Check serial number in Identify Controller data
+bool intel_rst_nvme_device::has_serial(const INTEL_NVME_PASS_THROUGH & pthru)
+{
+  for (int i = 4; i < 24; i++) {
+    if (pthru.DataBuffer[i] && pthru.DataBuffer[i] != ' ')
+      return true;
+  }
+  return false;
+}
+
+bool intel_rst_nvme_device::intel_rst_pass_through(unsigned path, const nvme_cmd_in & in, nvme_cmd_out & out)
+{
+  // Only reads: writes and commands without data are untested
+  if (!(in.opcode == nvme_admin_identify || in.opcode == nvme_admin_get_log_page))
+    return set_err(ENOSYS, "NVMe command 0x%02x not supported with Intel RST", in.opcode);
+  INTEL_NVME_PASS_THROUGH pthru;
+  if (in.size > sizeof(pthru.DataBuffer))
+    return set_err(EINVAL, "NVMe data buffer too large");
+
+  if (!submit(get_fh(), path, in, pthru))
+    return set_err(EIO, "Intel RST NVMe pass-through failed, Error=%u", (unsigned)GetLastError());
+
+  // The buffer was zeroed before the command, so any data is from the driver. Use it even if it
+  // comes with an error status, which was only seen with a single version of the driver.
+  bool id_ctrl = (in.opcode == nvme_admin_identify && in.cdw10 == 0x01);
+  if (!(id_ctrl ? has_serial(pthru) : nonempty(pthru.DataBuffer, in.size))) {
+    if (unsigned status = pthru.CplEntry[3] >> 17)
+      return set_nvme_err(out, status);
+    // Never empty if the command worked, unlike other log pages
+    if (in.opcode == nvme_admin_identify || (in.cdw10 & 0xff) == 0x02 /* SMART/Health */)
+      return set_err(EIO, "Intel RST NVMe pass-through returned no data, ReturnCode=%u",
+        (unsigned)pthru.SrbIoCtrl.ReturnCode);
+  }
+
+  memcpy(in.buffer, pthru.DataBuffer, in.size);
+  out.result = pthru.CplEntry[0];
+  return true;
+}
+
+bool intel_rst_nvme_device::csmi_info_ioctl(HANDLE h, unsigned code, const char * sig,
+  IOCTL_HEADER * buf, unsigned size)
+{
+  memset(buf, 0, size);
+  buf->HeaderLength = sizeof(IOCTL_HEADER);
+  memcpy(buf->Signature, sig, strlen(sig)); // zero padded
+  buf->Timeout = CSMI_SAS_TIMEOUT;
+  buf->ControlCode = code;
+  buf->Length = size - sizeof(IOCTL_HEADER);
+  DWORD num_out = 0;
+  return (DeviceIoControl(h, IOCTL_SCSI_MINIPORT, buf, size, buf, size, &num_out, (OVERLAPPED *)0)
+          && !buf->ReturnCode);
+}
+
+HANDLE intel_rst_nvme_device::open_rst_port(HANDLE hdevice, unsigned & path)
+{
+  INTEL_SCSI_ADDRESS addr{};
+  addr.Length = sizeof(addr);
+  DWORD num_out = 0;
+  if (!DeviceIoControl(hdevice, IOCTL_SCSI_GET_ADDRESS, &addr, sizeof(addr), &addr, sizeof(addr),
+        &num_out, (OVERLAPPED *)0) || num_out < sizeof(addr))
+    return INVALID_HANDLE_VALUE;
+
+  char devpath[30];
+  snprintf(devpath, sizeof(devpath), "\\\\.\\Scsi%u:", addr.PortNumber);
+  HANDLE h = CreateFileA(devpath, GENERIC_READ|GENERIC_WRITE, FILE_SHARE_READ|FILE_SHARE_WRITE,
+    (SECURITY_ATTRIBUTES *)0, OPEN_EXISTING, 0, 0);
+  if (h == INVALID_HANDLE_VALUE)
+    return INVALID_HANDLE_VALUE;
+
+  CSMI_SAS_DRIVER_INFO_BUFFER driver_buf;
+  CSMI_SAS_RAID_INFO_BUFFER raid_buf;
+  bool found = false;
+  if (   csmi_info_ioctl(h, CC_CSMI_SAS_GET_DRIVER_INFO, CSMI_ALL_SIGNATURE,
+           &driver_buf.IoctlHeader, sizeof(driver_buf))
+      && is_intel_rst_driver(driver_buf.Information)
+      && csmi_info_ioctl(h, CC_CSMI_SAS_GET_RAID_INFO, CSMI_RAID_SIGNATURE,
+           &raid_buf.IoctlHeader, sizeof(raid_buf))) {
+    // With RAID sets, this may be a volume. It is not known what the driver returns for these
+    unsigned num_sets = raid_buf.Information.uNumRaidSets;
+    if (nvme_debugmode > 1)
+      lib_printf("  Intel RST: port=%u, path=%u, target=%u, lun=%u, RAID sets=%u\n",
+        addr.PortNumber, addr.PathId, addr.TargetId, addr.Lun, num_sets);
+    if (!num_sets) {
+      nvme_cmd_in in;
+      in.opcode = nvme_admin_identify;
+      in.cdw10 = 0x01; // Controller
+      INTEL_NVME_PASS_THROUGH pthru;
+      found = (submit(h, addr.PathId, in, pthru) && has_serial(pthru));
+    }
+  }
+
+  if (!found) {
+    CloseHandle(h);
+    return INVALID_HANDLE_VALUE;
+  }
+  path = addr.PathId;
+  return h;
+}
+
+
+/////////////////////////////////////////////////////////////////////////////
 // win10_nvme_device
 
 class win10_nvme_device
-: public /*implements*/ nvme_device,
-  public /*extends*/ win_smart_device
+: public /*extends*/ intel_rst_nvme_device
 {
 public:
   win10_nvme_device(smart_interface * intf, const char * dev_name,
@@ -3866,30 +4081,12 @@ private:
 
   bool nvme_storage_protocol_command(const nvme_cmd_in & in, nvme_cmd_out & out);
 
-  // iaStorVD rejects IOCTL_STORAGE_QUERY_PROPERTY(NVMe) (Error=1). Identify and
-  // Get Log Page then go through Intel's SCSI miniport pass-through.
-  bool nvme_intel_rst_pass_through(const nvme_cmd_in & in, nvme_cmd_out & out);
+  // Continue with the Intel RST driver if the drive is behind it
+  bool switch_to_intel_rst();
 
-  bool intel_rst_bind();
-
-  bool intel_rst_command(const nvme_cmd_in & in, nvme_cmd_out & out);
-
-  enum {
-    nvme_transport_unknown = 0,
-    nvme_transport_win = 1,
-    nvme_transport_intel = 2
-  };
-  enum {
-    intel_unknown = 0,
-    intel_ready = 1,
-    intel_missing = 2
-  };
-
-  int m_nvme_transport{nvme_transport_unknown};
-  int m_intel_state{intel_unknown};
-  int m_rst_port{-1};
-  int m_rst_path{-1};
-  long m_query_error{0};
+  enum { transport_unknown, transport_win, transport_intel_rst };
+  int m_transport{transport_unknown};
+  unsigned m_rst_path{};
 };
 
 
@@ -3898,7 +4095,7 @@ private:
 win10_nvme_device::win10_nvme_device(smart_interface * intf, const char * dev_name,
   const char * req_type, unsigned nsid)
 : smart_device(intf, dev_name, "nvme", req_type),
-  nvme_device(nsid)
+  intel_rst_nvme_device(nsid)
 {
 }
 
@@ -3966,6 +4163,23 @@ bool win10_nvme_device::open(int phydrive, int logdrive)
   // TODO: Get NSID of current device
   if (!get_nsid())
     set_nsid(0xffffffff);
+
+  // Don't retry the Windows functions if reopened
+  if (m_transport == transport_intel_rst && !switch_to_intel_rst()) {
+    close();
+    return set_err(EIO, "%s: no longer behind Intel RST", devpath);
+  }
+  return true;
+}
+
+bool win10_nvme_device::switch_to_intel_rst()
+{
+  HANDLE h = open_rst_port(get_fh(), m_rst_path);
+  if (h == INVALID_HANDLE_VALUE)
+    return false;
+  CloseHandle(get_fh());
+  set_fh(h);
+  m_transport = transport_intel_rst;
   return true;
 }
 
@@ -4034,7 +4248,6 @@ bool win10_nvme_device::nvme_storage_query_property(const nvme_cmd_in & in, nvme
         &num_out, (OVERLAPPED*)0)) {
     err = GetLastError();
   }
-  m_query_error = err;
 
   if (nvme_debugmode > 1)
     lib_printf("  [STORAGE_QUERY_PROPERTY: ReturnData=0x%08x, Reserved[3]={0x%x, 0x%x, 0x%x}]\n",
@@ -4109,269 +4322,27 @@ bool win10_nvme_device::nvme_storage_protocol_command(const nvme_cmd_in & in, nv
 
 bool win10_nvme_device::nvme_pass_through(const nvme_cmd_in & in, nvme_cmd_out & out)
 {
+  if (m_transport == transport_intel_rst)
+    return intel_rst_pass_through(m_rst_path, in, out);
+
   if (in.cdw11 || in.cdw12 || in.cdw13 || in.cdw14 || in.cdw15)
     return set_err(ENOSYS, "Nonzero NVMe command dwords 11-15 not supported");
 
   switch (in.opcode) {
     case nvme_admin_identify:
     case nvme_admin_get_log_page:
-      if (m_nvme_transport != nvme_transport_intel) {
-        if (nvme_storage_query_property(in, out)) {
-          m_nvme_transport = nvme_transport_win;
-          return true;
-        }
-        // iaStorVD rejects the Microsoft NVMe IOCTL with ERROR_INVALID_FUNCTION.
-        if (m_query_error != ERROR_INVALID_FUNCTION)
-          return false;
-        m_nvme_transport = nvme_transport_intel;
+      if (nvme_storage_query_property(in, out)) {
+        m_transport = transport_win;
+        return true;
       }
-      if (!nvme_intel_rst_pass_through(in, out))
+      // The Intel RST driver doesn't support this, the error varies between its versions
+      if (!(m_transport == transport_unknown && switch_to_intel_rst()))
         return false;
       clear_err();
-      return true;
+      return intel_rst_pass_through(m_rst_path, in, out);
     default:
       return nvme_storage_protocol_command(in, out);
   }
-}
-
-namespace {
-
-#ifndef IOCTL_SCSI_GET_ADDRESS
-#define IOCTL_SCSI_GET_ADDRESS 0x00041018
-#endif
-SMARTMON_STATIC_ASSERT(IOCTL_SCSI_GET_ADDRESS == 0x00041018);
-
-enum { intel_nvme_ctrl = 0xF0002808 };
-
-struct intel_scsi_address {
-  ULONG Length;
-  UCHAR PortNumber;
-  UCHAR PathId;
-  UCHAR TargetId;
-  UCHAR Lun;
-};
-SMARTMON_ASSERT_SIZEOF(intel_scsi_address, 8);
-
-#pragma pack(1)
-struct intel_nvme_cmd {
-  ULONG CDW0;
-  ULONG NSID;
-  ULONG Rsvd1[2];
-  ULONGLONG MPTR;
-  ULONGLONG PRP1;
-  ULONGLONG PRP2;
-  ULONG CDW10;
-  ULONG CDW11;
-  ULONG CDW12;
-  ULONG CDW13;
-  ULONG CDW14;
-  ULONG CDW15;
-};
-#pragma pack()
-SMARTMON_ASSERT_SIZEOF(intel_nvme_cmd, 64);
-
-#pragma pack(1)
-struct intel_nvme_tail {
-  ULONG CplEntry[4];
-  ULONG QueueId;
-  ULONG ParamBufLen;
-  ULONG ReturnBufferLen;
-  UCHAR Rsvd2[0x28];
-};
-#pragma pack()
-SMARTMON_ASSERT_SIZEOF(intel_nvme_tail, 68);
-
-#pragma pack(1)
-struct intel_nvme_pt {
-  SRB_IO_CONTROL SRB;
-  UCHAR Version;
-  UCHAR PathId;
-  UCHAR TargetID;
-  UCHAR Lun;
-  intel_nvme_cmd Cmd;
-  intel_nvme_tail Tail;
-  UCHAR DataBuffer[0x1000];
-};
-#pragma pack()
-SMARTMON_ASSERT_SIZEOF(intel_nvme_pt, 28 + 4 + 64 + 68 + 0x1000);
-SMARTMON_STATIC_ASSERT(offsetof(intel_nvme_pt, Cmd.CDW0) == 32);
-SMARTMON_STATIC_ASSERT(offsetof(intel_nvme_pt, Cmd.CDW10) == 72);
-SMARTMON_STATIC_ASSERT(offsetof(intel_nvme_pt, Tail.ParamBufLen) == 116);
-SMARTMON_STATIC_ASSERT(offsetof(intel_nvme_pt, Tail.ReturnBufferLen) == 120);
-SMARTMON_STATIC_ASSERT(offsetof(intel_nvme_pt, DataBuffer) == 164);
-
-class intel_handle
-{
-public:
-  explicit intel_handle(HANDLE h) : m_h(h) { }
-  ~intel_handle()
-    { if (m_h != INVALID_HANDLE_VALUE) CloseHandle(m_h); }
-  HANDLE get() const
-    { return m_h; }
-private:
-  HANDLE m_h;
-  intel_handle(const intel_handle &);
-  void operator=(const intel_handle &);
-};
-
-bool intel_serial_present(const UCHAR * data, unsigned size)
-{
-  if (size < 24)
-    return false;
-  for (unsigned i = 4; i < 24; i++) {
-    if (data[i] != 0 && data[i] != ' ')
-      return true;
-  }
-  return false;
-}
-
-unsigned intel_nvme_status(const intel_nvme_pt & pt)
-{
-  return pt.Tail.CplEntry[3] >> 17;
-}
-
-bool intel_submit(HANDLE handle, unsigned path, const nvme_cmd_in & in, intel_nvme_pt & pt)
-{
-  if (path > 255 || in.size > sizeof(pt.DataBuffer))
-    return false;
-  memset(&pt, 0, sizeof(pt));
-  pt.SRB.HeaderLength = sizeof(SRB_IO_CONTROL);
-  memcpy(pt.SRB.Signature, "IntelNvm", 8);
-  pt.SRB.Timeout = 10;
-  pt.SRB.ControlCode = intel_nvme_ctrl;
-  pt.SRB.Length = sizeof(pt) - sizeof(SRB_IO_CONTROL);
-  pt.Version = 1;
-  pt.PathId = (UCHAR)path;
-  pt.Cmd.CDW0 = in.opcode;
-  pt.Cmd.NSID = in.nsid;
-  pt.Cmd.CDW10 = in.cdw10;
-  pt.Cmd.CDW11 = in.cdw11;
-  pt.Cmd.CDW12 = in.cdw12;
-  pt.Cmd.CDW13 = in.cdw13;
-  pt.Cmd.CDW14 = in.cdw14;
-  pt.Cmd.CDW15 = in.cdw15;
-  pt.Tail.ParamBufLen = sizeof(pt) - sizeof(pt.DataBuffer);
-  pt.Tail.ReturnBufferLen = sizeof(pt.DataBuffer);
-  if ((in.direction() & nvme_cmd_in::data_out) && in.size && in.buffer)
-    memcpy(pt.DataBuffer, in.buffer, in.size);
-
-  DWORD num_out = 0;
-  return !!DeviceIoControl(handle, IOCTL_SCSI_MINIPORT,
-    &pt, sizeof(pt), &pt, sizeof(pt), &num_out, (OVERLAPPED *)0);
-}
-
-bool intel_controller_ok(HANDLE handle, unsigned path)
-{
-  nvme_cmd_in in;
-  in.opcode = nvme_admin_identify;
-  in.nsid = 0;
-  in.cdw10 = 1;
-  intel_nvme_pt pt;
-  if (!intel_submit(handle, path, in, pt))
-    return false;
-  if (intel_nvme_status(pt))
-    return false;
-  return intel_serial_present(pt.DataBuffer, sizeof(pt.DataBuffer));
-}
-
-} // namespace
-
-bool win10_nvme_device::intel_rst_bind()
-{
-  intel_scsi_address addr;
-  memset(&addr, 0, sizeof(addr));
-  addr.Length = sizeof(addr);
-  DWORD num_out = 0;
-  if (!DeviceIoControl(get_fh(), IOCTL_SCSI_GET_ADDRESS,
-        &addr, sizeof(addr), &addr, sizeof(addr), &num_out, (OVERLAPPED *)0))
-    return set_err(EIO, "IOCTL_SCSI_GET_ADDRESS failed, Error=%u", (unsigned)GetLastError());
-  if (num_out < offsetof(intel_scsi_address, TargetId))
-    return set_err(EIO, "IOCTL_SCSI_GET_ADDRESS returned a short buffer");
-
-  char devpath[32];
-  snprintf(devpath, sizeof(devpath), "\\\\.\\Scsi%u:", (unsigned)addr.PortNumber);
-  HANDLE raw = CreateFileA(devpath, GENERIC_READ | GENERIC_WRITE,
-    FILE_SHARE_READ | FILE_SHARE_WRITE,
-    (SECURITY_ATTRIBUTES *)0, OPEN_EXISTING, 0, (HANDLE)0);
-  if (raw == INVALID_HANDLE_VALUE) {
-    long err = GetLastError();
-    if (err == ERROR_ACCESS_DENIED)
-      return set_err(EACCES, "%s: access denied", devpath);
-    return set_err(EIO, "%s: Error=%ld", devpath, err);
-  }
-  intel_handle handle(raw);
-
-  // Remember the first path that identifies. Later commands reuse it.
-  int chosen = -1;
-  if (intel_controller_ok(handle.get(), addr.PathId))
-    chosen = addr.PathId;
-  else {
-    for (unsigned path = 0; path < 16; path++) {
-      if (path == addr.PathId)
-        continue;
-      if (!intel_controller_ok(handle.get(), path))
-        continue;
-      chosen = (int)path;
-      break;
-    }
-  }
-
-  if (chosen < 0) {
-    m_intel_state = intel_missing;
-    return set_err(EIO, "Intel RST NVMe pass-through failed");
-  }
-  m_rst_port = addr.PortNumber;
-  m_rst_path = chosen;
-  m_intel_state = intel_ready;
-  return true;
-}
-
-bool win10_nvme_device::intel_rst_command(const nvme_cmd_in & in, nvme_cmd_out & out)
-{
-  if (m_rst_port < 0 || m_rst_port > 255 || m_rst_path < 0 || m_rst_path > 255)
-    return set_err(EIO, "Intel RST NVMe pass-through failed");
-
-  char devpath[32];
-  snprintf(devpath, sizeof(devpath), "\\\\.\\Scsi%u:", (unsigned)m_rst_port);
-  HANDLE raw = CreateFileA(devpath, GENERIC_READ | GENERIC_WRITE,
-    FILE_SHARE_READ | FILE_SHARE_WRITE,
-    (SECURITY_ATTRIBUTES *)0, OPEN_EXISTING, 0, (HANDLE)0);
-  if (raw == INVALID_HANDLE_VALUE) {
-    long err = GetLastError();
-    if (err == ERROR_ACCESS_DENIED)
-      return set_err(EACCES, "%s: access denied", devpath);
-    return set_err(EIO, "%s: Error=%ld", devpath, err);
-  }
-  intel_handle handle(raw);
-
-  intel_nvme_pt pt;
-  if (!intel_submit(handle.get(), (unsigned)m_rst_path, in, pt)) {
-    unsigned err = (unsigned)GetLastError();
-    return set_err(EIO, "Intel RST NVMe pass-through failed, Error=%u", err);
-  }
-
-  unsigned status = intel_nvme_status(pt);
-  if (status)
-    return set_nvme_err(out, status);
-
-  if ((in.direction() & nvme_cmd_in::data_in) && in.size)
-    memcpy(in.buffer, pt.DataBuffer, in.size);
-  out.result = pt.Tail.CplEntry[0];
-  return true;
-}
-
-bool win10_nvme_device::nvme_intel_rst_pass_through(const nvme_cmd_in & in, nvme_cmd_out & out)
-{
-  if (in.size > 0x1000)
-    return set_err(EINVAL, "NVMe data buffer too large");
-  if (in.size && !in.buffer && in.direction() != nvme_cmd_in::no_data)
-    return set_err(EINVAL, "NVMe data buffer missing");
-
-  if (m_intel_state == intel_unknown && !intel_rst_bind())
-    return false;
-  if (m_intel_state == intel_missing)
-    return set_err(EIO, "Intel RST NVMe pass-through failed");
-  return intel_rst_command(in, out);
 }
 
 /////////////////////////////////////////////////////////////////////////////
@@ -4380,13 +4351,12 @@ bool win10_nvme_device::nvme_intel_rst_pass_through(const nvme_cmd_in & in, nvme
 // drive with path id P behind \\\\.\\ScsiC:
 
 class win_intel_rst_device
-: public /*implements*/ nvme_device,
-  public /*extends*/ win_smart_device
+: public /*extends*/ intel_rst_nvme_device
 {
 public:
   win_intel_rst_device(smart_interface * intf, const char * dev_name, const char * req_type,
     unsigned nsid)
-  : smart_device(intf, dev_name, "nvme", req_type), nvme_device(nsid), m_path(0) { }
+  : smart_device(intf, dev_name, "nvme", req_type), intel_rst_nvme_device(nsid) { }
 
   virtual bool open() override
   {
@@ -4408,105 +4378,10 @@ public:
   }
 
   virtual bool nvme_pass_through(const nvme_cmd_in & in, nvme_cmd_out & out) override
-  {
-    // Only reads: the protocol has no direction field, and writes are untested
-    if (!(in.opcode == nvme_admin_identify || in.opcode == nvme_admin_get_log_page))
-      return set_err(ENOSYS, "NVMe command 0x%02x not supported with Intel RST", in.opcode);
-    if (in.size > 0x1000)
-      return set_err(EINVAL, "NVMe data buffer too large");
-    intel_nvme_pt pt;
-    if (!submit(in, pt))
-      return set_err(EIO, "Intel RST NVMe pass-through failed, Error=%u", (unsigned)GetLastError());
-
-    bool id_ctrl = (in.opcode == nvme_admin_identify && in.cdw10 == 0x01);
-    if (id_ctrl && !intel_serial_present(pt.DataBuffer, in.size)) {
-      // Possibly only the first command fails, so send Identify Namespace and retry
-      nvme_cmd_in ns_in;
-      ns_in.opcode = nvme_admin_identify;
-      ns_in.nsid = 1;
-      ns_in.size = 0x1000;
-      intel_nvme_pt ns_pt;
-      submit(ns_in, ns_pt);
-      if (!submit(in, pt))
-        return set_err(EIO, "Intel RST NVMe pass-through failed, Error=%u", (unsigned)GetLastError());
-    }
-
-    // Some members return valid data with an error status. The buffer was zeroed before the
-    // command, so any data is from the driver.
-    if (!(id_ctrl ? intel_serial_present(pt.DataBuffer, in.size) : nonempty(pt.DataBuffer, in.size))) {
-      if (nvme_debugmode > 1) {
-        print_data(pt.DataBuffer);
-        if (id_ctrl)
-          try_vroc_identify();
-      }
-      if (unsigned status = intel_nvme_status(pt))
-        return set_nvme_err(out, status);
-      if (in.opcode == nvme_admin_identify)
-        return set_err(EIO, "Intel RST NVMe pass-through returned no data, ReturnCode=%u",
-          (unsigned)pt.SRB.ReturnCode);
-    }
-    memcpy(in.buffer, pt.DataBuffer, in.size);
-    out.result = pt.Tail.CplEntry[0];
-    return true;
-  }
+    { return intel_rst_pass_through(m_path, in, out); }
 
 private:
-  bool submit(const nvme_cmd_in & in, intel_nvme_pt & pt)
-  {
-    bool ok = intel_submit(get_fh(), m_path, in, pt);
-    if (nvme_debugmode > 1) {
-      long err = (ok ? 0 : GetLastError());
-      lib_printf("  IntelNvm(path=%u, opcode=0x%02x, cdw10=0x%08x): Error=%ld, ReturnCode=%u, "
-        "CplEntry=%08x %08x %08x %08x, data=%s\n", m_path, in.opcode, in.cdw10, err,
-        (unsigned)pt.SRB.ReturnCode, (unsigned)pt.Tail.CplEntry[0], (unsigned)pt.Tail.CplEntry[1],
-        (unsigned)pt.Tail.CplEntry[2], (unsigned)pt.Tail.CplEntry[3],
-        (nonempty(pt.DataBuffer, sizeof(pt.DataBuffer)) ? "yes" : "no"));
-      SetLastError(err);
-    }
-    return ok;
-  }
-
-  // Print the start of rejected data, if any
-  static void print_data(const UCHAR * data)
-  {
-    if (nonempty(data, 0x1000))
-      dStrHex(data, 0x200, 0);
-  }
-
-  // Only for debugging: check whether the member responds to the protocol of the Intel VROC
-  // driver instead. The result is printed but not used.
-  void try_vroc_identify()
-  {
-    raw_buffer buf(offsetof(NVME_PASS_THROUGH_IOCTL, DataBuffer) + 0x1000);
-    NVME_PASS_THROUGH_IOCTL * pthru = reinterpret_cast<NVME_PASS_THROUGH_IOCTL *>(buf.data());
-    pthru->SrbIoCtrl.HeaderLength = sizeof(SRB_IO_CONTROL);
-    memcpy(pthru->SrbIoCtrl.Signature, "NvmeRAID", 8);
-    pthru->SrbIoCtrl.Timeout = 40;
-    pthru->SrbIoCtrl.ControlCode = NVME_PASS_THROUGH_SRB_IO_CODE;
-    pthru->SrbIoCtrl.ReturnCode = 0x86000000 | (m_path << 8); // In: address, member is the target id
-    pthru->SrbIoCtrl.Length = buf.size() - sizeof(SRB_IO_CONTROL);
-    pthru->NVMeCmd[0] = nvme_admin_identify;
-    pthru->NVMeCmd[10] = 0x01; // Identify Controller
-    pthru->Direction = nvme_cmd_in::data_in;
-    pthru->DataBufferLen = 0x1000;
-    pthru->ReturnBufferLen = buf.size();
-    pthru->DataBuffer[0] = 1;
-
-    DWORD num_out = 0;
-    BOOL ok = DeviceIoControl(get_fh(), IOCTL_SCSI_MINIPORT, pthru, buf.size(), pthru, buf.size(),
-      &num_out, (OVERLAPPED *)0);
-    long err = (ok ? 0 : GetLastError());
-    bool valid = (ok && intel_serial_present(pthru->DataBuffer, 0x1000));
-    lib_printf("  NvmeRAID(target=%u, opcode=0x%02x, cdw10=0x%08x): Error=%ld, ReturnCode=0x%08x, "
-      "CplEntry=%08x %08x %08x %08x, data=%s\n", m_path, (unsigned)pthru->NVMeCmd[0],
-      (unsigned)pthru->NVMeCmd[10], err, (unsigned)pthru->SrbIoCtrl.ReturnCode,
-      (unsigned)pthru->CplEntry[0], (unsigned)pthru->CplEntry[1], (unsigned)pthru->CplEntry[2],
-      (unsigned)pthru->CplEntry[3], (valid ? "yes" : "no"));
-    if (valid)
-      print_data(pthru->DataBuffer);
-  }
-
-  unsigned m_path;
+  unsigned m_path{};
 };
 
 /////////////////////////////////////////////////////////////////////////////
