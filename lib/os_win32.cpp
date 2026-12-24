@@ -3934,6 +3934,10 @@ protected:
   // For debugging only: try Identify Controller with the protocol of the Intel VROC driver
   static void debug_vroc_identify(HANDLE h, unsigned path);
 
+  /// Return NVMe status field without the phase bit
+  static unsigned get_status(const INTEL_NVME_PASS_THROUGH & pthru)
+    { return pthru.CplEntry[3] >> 17; }
+
   static bool has_serial(const INTEL_NVME_PASS_THROUGH & pthru);
 
 private:
@@ -4002,17 +4006,20 @@ bool intel_rst_nvme_device::intel_rst_pass_through(unsigned path, const nvme_cmd
   if (!submit(get_fh(), path, in, pthru))
     return set_err(EIO, "Intel RST NVMe pass-through failed, Error=%u", (unsigned)GetLastError());
 
-  // The buffer was zeroed before the command, so any data is from the driver. Use it even if it
-  // comes with an error status, which was only seen with a single version of the driver.
+  // The driver reports a failed command only here: DeviceIoControl() succeeds and ReturnCode is
+  // the same as for a successful one
+  unsigned status = get_status(pthru);
+  if (nvme_status_is_error(status))
+    return set_nvme_err(out, status);
+
+  // These are never empty if the command worked, unlike other log pages. The buffer was zeroed
+  // before the command, so any data is from the driver.
   bool id_ctrl = (in.opcode == nvme_admin_identify && in.cdw10 == 0x01);
-  if (!(id_ctrl ? has_serial(pthru) : nonempty(pthru.DataBuffer, in.size))) {
-    if (unsigned status = pthru.CplEntry[3] >> 17)
-      return set_nvme_err(out, status);
-    // Never empty if the command worked, unlike other log pages
-    if (in.opcode == nvme_admin_identify || (in.cdw10 & 0xff) == 0x02 /* SMART/Health */)
-      return set_err(EIO, "Intel RST NVMe pass-through returned no data, ReturnCode=%u",
-        (unsigned)pthru.SrbIoCtrl.ReturnCode);
-  }
+  bool smart_log = (in.opcode == nvme_admin_get_log_page && (in.cdw10 & 0xff) == 0x02);
+  if (   (id_ctrl && !has_serial(pthru))
+      || ((in.opcode == nvme_admin_identify || smart_log) && !nonempty(pthru.DataBuffer, in.size)))
+    return set_err(EIO, "Intel RST NVMe pass-through returned no data, ReturnCode=%u",
+      (unsigned)pthru.SrbIoCtrl.ReturnCode);
 
   memcpy(in.buffer, pthru.DataBuffer, in.size);
   out.result = pthru.CplEntry[0];
@@ -4140,7 +4147,7 @@ HANDLE intel_rst_nvme_device::open_rst_port(HANDLE hdevice, unsigned & path)
       in.opcode = nvme_admin_identify;
       in.cdw10 = 0x01; // Controller
       INTEL_NVME_PASS_THROUGH pthru;
-      found = (submit(h, addr.PathId, in, pthru) && has_serial(pthru));
+      found = (submit(h, addr.PathId, in, pthru) && !nvme_status_is_error(get_status(pthru)) && has_serial(pthru));
     }
     else if (nvme_debugmode > 1) {
       lib_printf("  [Probe: Identify Controller at address of RAID volume or drive next to it]\n");
