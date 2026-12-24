@@ -4137,27 +4137,17 @@ HANDLE intel_rst_nvme_device::open_rst_port(HANDLE hdevice, unsigned & path)
       && is_intel_rst_driver(driver_buf.Information)
       && csmi_info_ioctl(h, CC_CSMI_SAS_GET_RAID_INFO, CSMI_RAID_SIGNATURE,
            &raid_buf.IoctlHeader, sizeof(raid_buf))) {
-    // With RAID sets, this may be a volume. It is not known what the driver returns for these
+    // With RAID sets, this is a volume or a single drive next to it. Volumes don't answer
     unsigned num_sets = raid_buf.Information.uNumRaidSets;
     if (nvme_debugmode > 1)
       lib_printf("  Intel RST: port=%u, path=%u, target=%u, lun=%u, RAID sets=%u\n",
         addr.PortNumber, addr.PathId, addr.TargetId, addr.Lun, num_sets);
-    if (!num_sets) {
-      nvme_cmd_in in;
-      in.opcode = nvme_admin_identify;
-      in.cdw10 = 0x01; // Controller
-      INTEL_NVME_PASS_THROUGH pthru;
-      found = (submit(h, addr.PathId, in, pthru) && !nvme_status_is_error(get_status(pthru)) && has_serial(pthru));
-    }
-    else if (nvme_debugmode > 1) {
-      lib_printf("  [Probe: Identify Controller at address of RAID volume or drive next to it]\n");
-      nvme_cmd_in in;
-      in.opcode = nvme_admin_identify;
-      in.cdw10 = 0x01; // Controller
-      INTEL_NVME_PASS_THROUGH pthru;
-      if (submit(h, addr.PathId, in, pthru))
-        dStrHex(pthru.DataBuffer, 0x200, 0);
-    }
+    nvme_cmd_in in;
+    in.opcode = nvme_admin_identify;
+    in.cdw10 = 0x01; // Controller
+    INTEL_NVME_PASS_THROUGH pthru;
+    found = (   submit(h, addr.PathId, in, pthru)
+             && !nvme_status_is_error(get_status(pthru)) && has_serial(pthru));
   }
 
   if (!found) {
@@ -4902,8 +4892,8 @@ static win_dev_type get_controller_type(HANDLE hdevice, bool admin, GETVERSIONIN
       // Intel ICHxR RAID volume: reports SMART_GET_VERSION but does not support SMART_*
       if (is_intel_raid_volume(&data))
         return DEV_SCSI;
-      // Intel RST reports single NVMe drives as RAID. Some versions also claim that these
-      // support SMART_*
+      // Intel RST reports single NVMe drives as RAID, like its volumes. Some versions also claim
+      // that these support SMART_*
       if (admin && data.desc.BusType == BusTypeRAID) {
         unsigned path;
         HANDLE h = intel_rst_nvme_device::open_rst_port(hdevice, path);
