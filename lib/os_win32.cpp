@@ -1957,6 +1957,8 @@ bool win_ata_device::ata_identify_is_cached() const
 // Return true if NVMe commands may be sent to this driver. Only the consumer RST drivers
 // (iaStorA, iaStorAC, iaStorVD, ...) are known to support them, not iaStorE/S (RSTe, VROC)
 // or AMD rcraid
+// UNVERIFIED: We have only sent NVMe commands to iaStorAC 17.11. The author of upstream PR #662
+// used them with iaStorVD. Nothing is known about iaStorA and the other iaStorV*
 static bool is_intel_rst_driver(const CSMI_SAS_DRIVER_INFO & info)
 {
   char name[sizeof(info.szName) + 1] = "";
@@ -2234,6 +2236,7 @@ bool csmi_device::get_raid_drives(std::vector<CSMI_SAS_RAID_DRIVES> & drives)
       const CSMI_SAS_RAID_DRIVES & d = cfg->Configuration.Drives[j];
       if (!d.bModel[0])
         continue;
+      // UNVERIFIED: More than one RAID set. The only one seen had two drives
       // Several volumes may share the same drives
       bool seen = false;
       for (const auto & d2 : drives)
@@ -3894,6 +3897,7 @@ struct INTEL_NVME_PASS_THROUGH
   UCHAR Lun;
   ULONG NVMeCmd[16]; // Command DW[0...15]
   UCHAR IsIOCommandSet; // 0=Admin command. Moves the next field to an odd offset
+  // UNVERIFIED: This position with drivers other than iaStorAC 17.11
   ULONG CplEntry[4]; // Completion DW[0...3]
   UCHAR Reserved1[3];
   ULONG DataBufferOffset;
@@ -3958,6 +3962,7 @@ bool intel_rst_nvme_device::submit(HANDLE h, unsigned path, const nvme_cmd_in & 
   pthru.NVMeCmd[0] = in.opcode;
   pthru.NVMeCmd[1] = in.nsid;
   pthru.NVMeCmd[10] = in.cdw10;
+  // UNVERIFIED: Only CDW10 and CDW12 are known to reach the drive
   pthru.NVMeCmd[11] = in.cdw11;
   pthru.NVMeCmd[12] = in.cdw12;
   pthru.NVMeCmd[13] = in.cdw13;
@@ -4137,6 +4142,8 @@ HANDLE intel_rst_nvme_device::open_rst_port(HANDLE hdevice, unsigned & path)
       && is_intel_rst_driver(driver_buf.Information)
       && csmi_info_ioctl(h, CC_CSMI_SAS_GET_RAID_INFO, CSMI_RAID_SIGNATURE,
            &raid_buf.IoctlHeader, sizeof(raid_buf))) {
+    // UNVERIFIED: No single drive has been seen, with or without RAID sets. Also, only a volume of
+    // iaStorAC 17.11 is known not to answer
     // With RAID sets, this is a volume or a single drive next to it. Volumes don't answer
     unsigned num_sets = raid_buf.Information.uNumRaidSets;
     if (nvme_debugmode > 1)
@@ -4271,6 +4278,7 @@ bool win10_nvme_device::open(int phydrive, int logdrive)
   return true;
 }
 
+// UNVERIFIED: Never done with a real drive, neither the first time nor if reopened
 bool win10_nvme_device::switch_to_intel_rst()
 {
   HANDLE h = open_rst_port(get_fh(), m_rst_path);
@@ -4892,6 +4900,8 @@ static win_dev_type get_controller_type(HANDLE hdevice, bool admin, GETVERSIONIN
       // Intel ICHxR RAID volume: reports SMART_GET_VERSION but does not support SMART_*
       if (is_intel_raid_volume(&data))
         return DEV_SCSI;
+      // UNVERIFIED: DEV_NVME has never been returned here for a real drive. It is known that it
+      // isn't for a SATA drive (iaStorAC 15.9) and a volume (17.11)
       // Intel RST reports single NVMe drives as RAID, like its volumes. Some versions also claim
       // that these support SMART_*
       if (admin && data.desc.BusType == BusTypeRAID) {
