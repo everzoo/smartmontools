@@ -4781,6 +4781,16 @@ static win_dev_type get_controller_type(HANDLE hdevice, bool admin, GETVERSIONIN
       // Intel ICHxR RAID volume: reports SMART_GET_VERSION but does not support SMART_*
       if (is_intel_raid_volume(&data))
         return DEV_SCSI;
+      // Intel RST reports single NVMe drives as RAID. Some versions also claim that these
+      // support SMART_*
+      if (admin && data.desc.BusType == BusTypeRAID) {
+        unsigned path;
+        HANDLE h = intel_rst_nvme_device::open_rst_port(hdevice, path);
+        if (h != INVALID_HANDLE_VALUE) {
+          CloseHandle(h);
+          return DEV_NVME;
+        }
+      }
       // LSI/3ware RAID volume: supports SMART_*
       if (admin && smart_get_version(hdevice, ata_version_ex) >= 0)
         return DEV_ATA;
