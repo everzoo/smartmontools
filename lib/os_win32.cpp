@@ -4900,8 +4900,9 @@ static win_dev_type get_controller_type(HANDLE hdevice, bool admin, GETVERSIONIN
       // Intel ICHxR RAID volume: reports SMART_GET_VERSION but does not support SMART_*
       if (is_intel_raid_volume(&data))
         return DEV_SCSI;
-      // UNVERIFIED: DEV_NVME has never been returned here for a real drive. It is only known that
-      // it isn't for a volume (iaStorAC 17.11). No SATA drive with bus type RAID has been seen
+      // UNVERIFIED: No real drive has been detected as DEV_NVME here yet. The only disk with bus type
+      // RAID we have seen is a RAID volume (iaStorAC 17.11), which is correctly not detected as NVMe.
+      // Not seen yet: a single NVMe drive, or a SATA drive with bus type RAID
       // Intel RST reports single NVMe drives as RAID, like its volumes. Some versions also claim
       // that these support SMART_*
       if (admin && data.desc.BusType == BusTypeRAID) {
