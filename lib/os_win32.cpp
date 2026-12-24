@@ -2206,6 +2206,16 @@ bool csmi_device::get_raid_drives(std::vector<CSMI_SAS_RAID_DRIVES> & drives)
   memset(&info_buf, 0, sizeof(info_buf));
   if (!csmi_ioctl(CC_CSMI_SAS_GET_RAID_INFO, &info_buf.IoctlHeader, sizeof(info_buf)))
     return false;
+  if (scsi_debugmode > 1) {
+    lib_printf("CSMI_SAS_RAID_INFO, raw:\n");
+    dStrHex((const uint8_t *)&info_buf, sizeof(info_buf), 0);
+    CSMI_SAS_PHY_INFO_BUFFER phy_buf;
+    memset(&phy_buf, 0, sizeof(phy_buf));
+    if (csmi_ioctl(CC_CSMI_SAS_GET_PHY_INFO, &phy_buf.IoctlHeader, sizeof(phy_buf))) {
+      lib_printf("CSMI_SAS_PHY_INFO, raw:\n");
+      dStrHex((const uint8_t *)&phy_buf, offsetof(CSMI_SAS_PHY_INFO_BUFFER, Information.Phy[8]), 0);
+    }
+  }
   // The driver reports these, so limit them before they size a buffer
   unsigned num_sets = std::min(info_buf.Information.uNumRaidSets, (__u32)16);
   unsigned max_drives = std::min(info_buf.Information.uMaxDrivesPerSet, (__u32)64);
@@ -3914,7 +3924,15 @@ protected:
   /// Send command to the drive at PATH, get_fh() has to be the SCSI port.
   bool intel_rst_pass_through(unsigned path, const nvme_cmd_in & in, nvme_cmd_out & out);
 
-  static bool submit(HANDLE h, unsigned path, const nvme_cmd_in & in, INTEL_NVME_PASS_THROUGH & pthru);
+  static bool submit(HANDLE h, unsigned path, const nvme_cmd_in & in, INTEL_NVME_PASS_THROUGH & pthru,
+    bool quiet = false);
+
+  // For debugging only: commands which show how the driver behaves. The results are only printed.
+  // They only read, but the drive may count the one that has to fail in its error log.
+  static void debug_probes(HANDLE h, unsigned path);
+
+  // For debugging only: try Identify Controller with the protocol of the Intel VROC driver
+  static void debug_vroc_identify(HANDLE h, unsigned path);
 
   static bool has_serial(const INTEL_NVME_PASS_THROUGH & pthru);
 
@@ -3923,7 +3941,7 @@ private:
 };
 
 bool intel_rst_nvme_device::submit(HANDLE h, unsigned path, const nvme_cmd_in & in,
-  INTEL_NVME_PASS_THROUGH & pthru)
+  INTEL_NVME_PASS_THROUGH & pthru, bool quiet /* = false */)
 {
   memset(&pthru, 0, sizeof(pthru));
   pthru.SrbIoCtrl.HeaderLength = sizeof(SRB_IO_CONTROL);
@@ -3955,6 +3973,8 @@ bool intel_rst_nvme_device::submit(HANDLE h, unsigned path, const nvme_cmd_in & 
       (unsigned)pthru.SrbIoCtrl.ReturnCode, (unsigned)pthru.CplEntry[0], (unsigned)pthru.CplEntry[1],
       (unsigned)pthru.CplEntry[2], (unsigned)pthru.CplEntry[3],
       (nonempty(pthru.DataBuffer, sizeof(pthru.DataBuffer)) ? "yes" : "no"));
+  if (nvme_debugmode > 1 && !quiet)
+    dStrHex(&pthru.Version, offsetof(INTEL_NVME_PASS_THROUGH, DataBuffer) - sizeof(SRB_IO_CONTROL), 0);
 
   SetLastError(err);
   return !err;
@@ -3997,6 +4017,79 @@ bool intel_rst_nvme_device::intel_rst_pass_through(unsigned path, const nvme_cmd
   memcpy(in.buffer, pthru.DataBuffer, in.size);
   out.result = pthru.CplEntry[0];
   return true;
+}
+
+void intel_rst_nvme_device::debug_probes(HANDLE h, unsigned path)
+{
+  INTEL_NVME_PASS_THROUGH pthru;
+  nvme_cmd_in id;
+  id.opcode = nvme_admin_identify;
+  id.cdw10 = 0x01; // Controller
+
+  // The phase bit should change once the completion queue wraps around
+  lib_printf("  [Probe: 64 * Identify Controller]\n");
+  for (int i = 0; i < 64; i++) {
+    if (!submit(h, path, id, pthru, true))
+      return;
+  }
+
+  nvme_cmd_in log;
+  log.opcode = nvme_admin_get_log_page;
+  log.nsid = nvme_broadcast_nsid;
+  const unsigned offset = 128, size = 128; // Power On Hours, Unsafe Shutdowns, ...
+  if (!(pthru.DataBuffer[261] & 0x04))
+    lib_printf("  [Probe: log page offset not supported by drive]\n");
+  else {
+    lib_printf("  [Probe: SMART/Health log with and without offset]\n");
+    log.cdw10 = 0x02 | ((512 / 4 - 1) << 16);
+    if (!submit(h, path, log, pthru, true))
+      return;
+    unsigned char all[512];
+    memcpy(all, pthru.DataBuffer, sizeof(all));
+    log.cdw10 = 0x02 | ((size / 4 - 1) << 16);
+    log.cdw12 = offset;
+    if (!submit(h, path, log, pthru, true))
+      return;
+    lib_printf("  [Probe: result is %s]\n",
+      !memcmp(pthru.DataBuffer, all + offset, size) ? "the requested part, CDW12 works" :
+      !memcmp(pthru.DataBuffer, all, 16) ? "the start of the log, CDW12 is ignored" : "something else");
+    dStrHex(pthru.DataBuffer, size, 0);
+    log.cdw12 = 0;
+  }
+
+  lib_printf("  [Probe: reserved log page 0x6f, has to fail]\n");
+  log.cdw10 = 0x6f | ((512 / 4 - 1) << 16);
+  submit(h, path, log, pthru);
+  lib_printf("  [Probe: end]\n");
+}
+
+void intel_rst_nvme_device::debug_vroc_identify(HANDLE h, unsigned path)
+{
+  raw_buffer buf(offsetof(NVME_PASS_THROUGH_IOCTL, DataBuffer) + 0x1000);
+  NVME_PASS_THROUGH_IOCTL * pthru = reinterpret_cast<NVME_PASS_THROUGH_IOCTL *>(buf.data());
+  pthru->SrbIoCtrl.HeaderLength = sizeof(SRB_IO_CONTROL);
+  memcpy(pthru->SrbIoCtrl.Signature, "NvmeRAID", 8);
+  pthru->SrbIoCtrl.Timeout = 40;
+  pthru->SrbIoCtrl.ControlCode = NVME_PASS_THROUGH_SRB_IO_CODE;
+  pthru->SrbIoCtrl.ReturnCode = 0x86000000 | (path << 8); // In: address, member is the target id
+  pthru->SrbIoCtrl.Length = buf.size() - sizeof(SRB_IO_CONTROL);
+  pthru->NVMeCmd[0] = nvme_admin_identify;
+  pthru->NVMeCmd[10] = 0x01; // Controller
+  pthru->Direction = nvme_cmd_in::data_in;
+  pthru->DataBufferLen = 0x1000;
+  pthru->ReturnBufferLen = buf.size();
+  pthru->DataBuffer[0] = 1;
+
+  DWORD num_out = 0; long err = 0;
+  if (!DeviceIoControl(h, IOCTL_SCSI_MINIPORT, pthru, buf.size(), pthru, buf.size(),
+        &num_out, (OVERLAPPED *)0))
+    err = GetLastError();
+  lib_printf("  NvmeRAID(target=%u, opcode=0x06, cdw10=0x00000001): Error=%ld, ReturnCode=0x%08x, "
+    "CplEntry=%08x %08x %08x %08x\n", path, err, (unsigned)pthru->SrbIoCtrl.ReturnCode,
+    (unsigned)pthru->CplEntry[0], (unsigned)pthru->CplEntry[1], (unsigned)pthru->CplEntry[2],
+    (unsigned)pthru->CplEntry[3]);
+  if (!err)
+    dStrHex(pthru->DataBuffer, 0x200, 0);
 }
 
 bool intel_rst_nvme_device::csmi_info_ioctl(HANDLE h, unsigned code, const char * sig,
@@ -4048,6 +4141,15 @@ HANDLE intel_rst_nvme_device::open_rst_port(HANDLE hdevice, unsigned & path)
       in.cdw10 = 0x01; // Controller
       INTEL_NVME_PASS_THROUGH pthru;
       found = (submit(h, addr.PathId, in, pthru) && has_serial(pthru));
+    }
+    else if (nvme_debugmode > 1) {
+      lib_printf("  [Probe: Identify Controller at address of RAID volume or drive next to it]\n");
+      nvme_cmd_in in;
+      in.opcode = nvme_admin_identify;
+      in.cdw10 = 0x01; // Controller
+      INTEL_NVME_PASS_THROUGH pthru;
+      if (submit(h, addr.PathId, in, pthru))
+        dStrHex(pthru.DataBuffer, 0x200, 0);
     }
   }
 
@@ -4378,10 +4480,22 @@ public:
   }
 
   virtual bool nvme_pass_through(const nvme_cmd_in & in, nvme_cmd_out & out) override
-    { return intel_rst_pass_through(m_path, in, out); }
+  {
+    if (   !m_probed && nvme_debugmode > 1
+        && in.opcode == nvme_admin_get_log_page && (in.cdw10 & 0xff) == 0x02) {
+      m_probed = true;
+      debug_probes(get_fh(), m_path);
+    }
+    return intel_rst_pass_through(m_path, in, out);
+  }
+
+  /// For debugging only, used while scanning
+  void debug_scan()
+    { debug_vroc_identify(get_fh(), m_path); }
 
 private:
   unsigned m_path{};
+  bool m_probed{};
 };
 
 /////////////////////////////////////////////////////////////////////////////
@@ -5100,9 +5214,12 @@ bool win_smart_interface::scan_smart_devices(smart_device_list & devlist,
       if (nvme && test_dev.get_raid_drives(members)) {
         for (const auto & member : members) {
           snprintf(name, sizeof(name)-1, "/dev/intelrst%d,%u", i, member.bSASAddress[2]);
-          smart_device_auto_ptr dev( new win_intel_rst_device(this, name, "nvme", 0) );
+          win_intel_rst_device * rst_dev = new win_intel_rst_device(this, name, "nvme", 0);
+          smart_device_auto_ptr dev(rst_dev);
           nvme_id_ctrl id_ctrl;
           bool found = (dev->open() && nvme_read_id_ctrl(dev->to_nvme(), id_ctrl));
+          if (nvme_debugmode > 1 && dev->is_open())
+            rst_dev->debug_scan();
           dev->close();
           if (found)
             devlist.push_back(dev);
